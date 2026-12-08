@@ -28,6 +28,11 @@ static MiniRow row_load;    // первая строка, левая полов�
 static MiniRow row_gridpw;  // первая строка, правая половина: мощность сети
 static MiniRow row_batt;
 static MiniRow row_grid;
+static lv_obj_t* label_batt_temp;  // температура батареи справа от подписи BATTERY
+
+// Температура батареи вне 5..45 °C — красным (как на вкладках Battery и Flow основного).
+static const float BATT_TEMP_LOW_C = 5.0f;
+static const float BATT_TEMP_HIGH_C = 45.0f;
 
 // Раскладка 320×240: статус сверху (~24 px), под ним три строки с зазором 2 px.
 // Первая строка разбита на две половины (LOAD | GRID), шрифт тот же 48, «kW» — в подписи.
@@ -243,9 +248,38 @@ static void applyStale() {
         lv_obj_set_style_text_color(r->value, colorGrey(), 0);
         lv_obj_set_style_text_color(r->sub, colorGrey(), 0);
     }
+    lv_obj_set_style_text_color(label_batt_temp, colorGrey(), 0);
 }
 
-/** Строка статуса: время, свежесть данных инвертора, Wi‑Fi. Таймер LVGL раз в секунду. */
+// Строка статуса от x=5 до шестерёнки (x≈294) с запасом.
+static const lv_coord_t STATUS_TEXT_MAX_W = 280;
+
+/** Ширина строки статуса в px (команды recolor не считаются). */
+static lv_coord_t statusTextWidth(const String& s) {
+    return lv_txt_get_width(s.c_str(), s.length(), &lv_font_montserrat_14, 0, LV_TEXT_FLAG_RECOLOR);
+}
+
+/**
+ * SSID, укороченный до «..», чтобы head + SSID + tail влезли в STATUS_TEXT_MAX_W (как у основного).
+ * «#» экранируется после обрезки, чтобы не разрезать пару «##». Символа «…» в шрифте нет.
+ */
+static String statusFitSsid(const String& head, String ssid, const String& tail) {
+    bool cut = false;
+    while (ssid.length() > 0) {
+        String s = ssid;
+        s.replace("#", "##");  // «#» в recolor — команда цвета, «##» — сам символ
+        if (cut) s += "..";
+        if (statusTextWidth(head + s + tail) <= STATUS_TEXT_MAX_W) return s;
+        // Убрать последний символ UTF-8 целиком.
+        int n = ssid.length() - 1;
+        while (n > 0 && ((uint8_t)ssid[n] & 0xC0) == 0x80) n--;
+        ssid.remove(n);
+        cut = true;
+    }
+    return "..";
+}
+
+/** Строка статуса: время, Wi‑Fi (значок и SSID), свежесть данных инвертора. Таймер LVGL раз в секунду. */
 static void updateStatusBar() {
     char timeStr[8] = "--:--";
     struct tm t;
@@ -253,10 +287,12 @@ static void updateStatusBar() {
 
     // Значок Wi‑Fi по уровню сигнала, как у основного: зелёный > -60 dBm, оранжевый до -75, иначе красный.
     lv_color_t wifiColor = lv_palette_main(LV_PALETTE_RED);
+    String ssid = "No WiFi";
     if (WiFi.status() == WL_CONNECTED) {
         int rssi = WiFi.RSSI();
         if (rssi > -60) wifiColor = lv_palette_main(LV_PALETTE_GREEN);
         else if (rssi > -75) wifiColor = lv_palette_main(LV_PALETTE_ORANGE);
+        ssid = WiFi.SSID();
     }
 
     String inv;
@@ -270,10 +306,13 @@ static void updateStatusBar() {
         else inv = String(alarmMode == ALARM_NONE ? "#F44336" : "#FFEB3B") + " no data " + String(ageS / 60) + " min#";
     }
 
-    char buf[96];
-    snprintf(buf, sizeof(buf), "%s   #%06lX %s#   %s", timeStr,
-             (unsigned long)(lv_color_to32(wifiColor) & 0xFFFFFF), LV_SYMBOL_WIFI, inv.c_str());
-    lv_label_set_text(label_status, buf);
+    // «11:11   📶 Home   7 s ago»: длинный SSID укорачивается, время и свежесть данных видны всегда.
+    char icon[24];
+    snprintf(icon, sizeof(icon), "#%06lX %s#", (unsigned long)(lv_color_to32(wifiColor) & 0xFFFFFF), LV_SYMBOL_WIFI);
+    String head = String(timeStr) + "   " + icon + " ";
+    String tail = "   " + inv;
+    String status = head + statusFitSsid(head, ssid, tail) + tail;
+    lv_label_set_text(label_status, status.c_str());
 
     applyStale();
     updateAlarmText();
@@ -302,6 +341,11 @@ void uiMiniUpdate() {
     if (soc < 20) socColor = lv_palette_main(LV_PALETTE_RED);
     else if (soc < 50) socColor = lv_palette_main(LV_PALETTE_ORANGE);
     setValue(row_batt, String(soc) + "%", socColor);
+
+    float temp = inverterGetBattTemp();
+    bool tempBad = temp < BATT_TEMP_LOW_C || temp > BATT_TEMP_HIGH_C;
+    setSub(label_batt_temp, String(temp, 1) + " °C",
+           tempBad ? lv_palette_main(LV_PALETTE_RED) : lv_palette_darken(LV_PALETTE_GREY, 4));
 
     int16_t battPwr = inverterGetBattPower();
     if (battPwr < -10)
@@ -361,6 +405,12 @@ void uiMiniBuild() {
     const lv_coord_t row2Y = ROW_Y0 + ROW1_H + ROW_GAP;
     row_batt = makeRow(tab_main, 4, row2Y, ROW_W, ROW_H, "BATTERY");
     row_grid = makeRow(tab_main, 4, row2Y + ROW_H + ROW_GAP, ROW_W, ROW_H, "GRID");
+
+    label_batt_temp = lv_label_create(lv_obj_get_parent(row_batt.caption));
+    lv_obj_set_style_text_font(label_batt_temp, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(label_batt_temp, colorGrey(), 0);
+    lv_label_set_text(label_batt_temp, "-- °C");
+    lv_obj_align_to(label_batt_temp, row_batt.caption, LV_ALIGN_OUT_RIGHT_MID, 12, 0);
 
     // Экран тревоги поверх строк табло, на всю вкладку. Статус и шестерёнка в top layer остаются сверху.
     alarm_panel = lv_obj_create(tab_main);
