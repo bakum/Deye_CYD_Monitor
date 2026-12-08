@@ -11,12 +11,18 @@
 #include <WiFi.h>
 #include <time.h>
 
-/** Строка табло: подпись слева сверху, пояснение слева снизу, крупное значение справа. */
+// Иконки вкладки Flow основного (src/flow_icons.c): 32×32, цвет через img_recolor.
+LV_IMG_DECLARE(flow_icon_pv);
+LV_IMG_DECLARE(flow_icon_grid);
+LV_IMG_DECLARE(flow_icon_battery);
+LV_IMG_DECLARE(flow_icon_home);
+
+/** Строка табло: иконка слева сверху, пояснение слева снизу, крупное значение справа. */
 struct MiniRow {
-    lv_obj_t* caption;
+    lv_obj_t* icon;
     lv_obj_t* sub;
     lv_obj_t* value;
-    lv_align_t valueAlign;  // в половинке значение прижато вниз, чтобы не наезжать на подпись
+    lv_align_t valueAlign;  // в ячейке значение прижато вниз, чтобы не наезжать на иконку
     lv_coord_t valueY;
 };
 
@@ -24,8 +30,9 @@ static lv_obj_t* tabview;
 static lv_obj_t* label_status;
 static lv_obj_t* btn_settings;
 static lv_obj_t* btn_back;
-static MiniRow row_load;    // первая строка, левая половина
-static MiniRow row_gridpw;  // первая строка, правая половина: мощность сети
+static MiniRow row_load;    // первая строка, левая треть: нагрузка
+static MiniRow row_gridpw;  // первая строка, средняя треть: мощность сети
+static MiniRow row_solar;   // первая строка, правая треть: мощность PV1 + PV2
 static MiniRow row_batt;
 static MiniRow row_grid;
 static lv_obj_t* label_batt_temp;  // температура батареи справа от подписи BATTERY
@@ -35,14 +42,19 @@ static const float BATT_TEMP_LOW_C = 5.0f;
 static const float BATT_TEMP_HIGH_C = 45.0f;
 
 // Раскладка 320×240: статус сверху (~24 px), под ним три строки с зазором 2 px.
-// Первая строка разбита на две половины (LOAD | GRID), шрифт тот же 48, «kW» — в подписи.
-// В половинке значение стоит под подписью, а не рядом, поэтому первая строка выше остальных.
+// Первая строка разбита на три ячейки (LOAD | GRID | SOLAR), «kW» — в подписи. В треть (~100 px)
+// число шрифтом 48 не влезает, поэтому там 36. Значение стоит под подписью, а не рядом,
+// поэтому первая строка выше остальных.
 static const lv_coord_t ROW_Y0 = 26;
 static const lv_coord_t ROW1_H = 80;
 static const lv_coord_t ROW_H = 64;
 static const lv_coord_t ROW_GAP = 2;
 static const lv_coord_t ROW_W = 312;
-static const lv_coord_t ROW_HALF_W = 154;
+static const lv_coord_t CELL_GAP = 4;
+static const lv_coord_t CELL_W = (ROW_W - 2 * CELL_GAP) / 3;  // 101
+
+// Меньше — солнца нет, значение серое.
+static const uint32_t SOLAR_IDLE_W = 10;
 
 // Мощность из сети выше «номинал инвертора − 1 kW» — красным (для 5 kW это 4 kW).
 static const int32_t GRID_HIGH_MARGIN_W = 1000;
@@ -87,8 +99,9 @@ static String formatDuration(uint32_t ms) {
     return String(min / 60) + "h " + String(min % 60) + "m";
 }
 
+/** Строка или ячейка табло. unit — мелкая единица в правом верхнем углу («kW»), NULL — без неё. */
 static MiniRow makeRow(lv_obj_t* parent, lv_coord_t x, lv_coord_t y, lv_coord_t w, lv_coord_t h,
-                       const char* caption) {
+                       const lv_img_dsc_t* icon, lv_color_t iconColor, const char* unit) {
     lv_obj_t* box = lv_obj_create(parent);
     lv_obj_set_size(box, w, h);
     lv_obj_set_pos(box, x, y);
@@ -98,25 +111,33 @@ static MiniRow makeRow(lv_obj_t* parent, lv_coord_t x, lv_coord_t y, lv_coord_t 
     lv_obj_clear_flag(box, LV_OBJ_FLAG_CLICKABLE);
 
     MiniRow r;
-    r.caption = lv_label_create(box);
-    lv_obj_set_style_text_font(r.caption, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(r.caption, colorGrey(), 0);
-    lv_label_set_text(r.caption, caption);
-    lv_obj_align(r.caption, LV_ALIGN_TOP_LEFT, 2, 2);
+    r.icon = lv_img_create(box);
+    lv_img_set_src(r.icon, icon);
+    lv_obj_set_style_img_recolor(r.icon, iconColor, 0);
+    lv_obj_set_style_img_recolor_opa(r.icon, LV_OPA_COVER, 0);
+    lv_obj_align(r.icon, LV_ALIGN_TOP_LEFT, 0, 0);
+
+    if (unit) {
+        lv_obj_t* u = lv_label_create(box);
+        lv_obj_set_style_text_font(u, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(u, colorGrey(), 0);
+        lv_label_set_text(u, unit);
+        lv_obj_align(u, LV_ALIGN_TOP_RIGHT, -2, 2);
+    }
 
     r.sub = lv_label_create(box);
     lv_obj_set_style_text_font(r.sub, &lv_font_montserrat_16, 0);
     lv_label_set_text(r.sub, "");
     lv_obj_align(r.sub, LV_ALIGN_BOTTOM_LEFT, 2, -2);
 
+    // В ячейке (треть строки) значение шрифтом 36 под иконкой, прижато вниз: рядом с иконкой не помещается.
+    bool cell = w < ROW_W;
     r.value = lv_label_create(box);
-    lv_obj_set_style_text_font(r.value, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_font(r.value, cell ? &lv_font_montserrat_36 : &lv_font_montserrat_48, 0);
     lv_obj_set_style_text_color(r.value, colorGrey(), 0);
     lv_label_set_text(r.value, "--");
-    // В половинке значение под подписью, прижато вниз: число шире половины не помещается рядом с подписью.
-    bool half = w < ROW_W;
-    r.valueAlign = half ? LV_ALIGN_BOTTOM_RIGHT : LV_ALIGN_RIGHT_MID;
-    r.valueY = half ? 4 : 0;
+    r.valueAlign = cell ? LV_ALIGN_BOTTOM_RIGHT : LV_ALIGN_RIGHT_MID;
+    r.valueY = cell ? 2 : 0;
     lv_obj_align(r.value, r.valueAlign, -2, r.valueY);
     return r;
 }
@@ -243,7 +264,7 @@ static void alarmTick() {
 static void applyStale() {
     if (staleShown || !isStale()) return;
     staleShown = true;
-    MiniRow* rows[] = {&row_load, &row_gridpw, &row_batt, &row_grid};
+    MiniRow* rows[] = {&row_load, &row_gridpw, &row_solar, &row_batt, &row_grid};
     for (MiniRow* r : rows) {
         lv_obj_set_style_text_color(r->value, colorGrey(), 0);
         lv_obj_set_style_text_color(r->sub, colorGrey(), 0);
@@ -335,6 +356,11 @@ void uiMiniUpdate() {
     else if (gridPwr < -10) gridPwrColor = lv_palette_main(LV_PALETTE_GREEN);
     setValue(row_gridpw, formatKw(gridPwr), gridPwrColor);
 
+    // Солнце: PV1 + PV2, как на вкладке Solar основного. Нет солнца — серым.
+    uint32_t pvTotal = inverterGetPvTotalPower();
+    setValue(row_solar, formatKw(pvTotal),
+             pvTotal >= SOLAR_IDLE_W ? lv_palette_main(LV_PALETTE_ORANGE) : colorGrey());
+
     // Батарея: SOC цветом как дуга на вкладке Battery; мощность < 0 — заряд.
     uint16_t soc = inverterGetBattSOC();
     lv_color_t socColor = lv_palette_main(LV_PALETTE_GREEN);
@@ -400,17 +426,21 @@ void uiMiniBuild() {
 
     lv_obj_set_style_pad_all(tab_main, 0, 0);
     lv_obj_clear_flag(tab_main, LV_OBJ_FLAG_SCROLLABLE);
-    row_load = makeRow(tab_main, 4, ROW_Y0, ROW_HALF_W, ROW1_H, "LOAD, kW");
-    row_gridpw = makeRow(tab_main, 4 + ROW_W - ROW_HALF_W, ROW_Y0, ROW_HALF_W, ROW1_H, "GRID, kW");
+    // Иконки как на Flow основного: солнце оранжевое, остальные тёмно-серые.
+    const lv_color_t iconDark = lv_palette_darken(LV_PALETTE_GREY, 4);
+    row_load = makeRow(tab_main, 4, ROW_Y0, CELL_W, ROW1_H, &flow_icon_home, iconDark, "kW");
+    row_gridpw = makeRow(tab_main, 4 + CELL_W + CELL_GAP, ROW_Y0, CELL_W, ROW1_H, &flow_icon_grid, iconDark, "kW");
+    row_solar = makeRow(tab_main, 4 + 2 * (CELL_W + CELL_GAP), ROW_Y0, CELL_W, ROW1_H, &flow_icon_pv,
+                        lv_palette_main(LV_PALETTE_ORANGE), "kW");
     const lv_coord_t row2Y = ROW_Y0 + ROW1_H + ROW_GAP;
-    row_batt = makeRow(tab_main, 4, row2Y, ROW_W, ROW_H, "BATTERY");
-    row_grid = makeRow(tab_main, 4, row2Y + ROW_H + ROW_GAP, ROW_W, ROW_H, "GRID");
+    row_batt = makeRow(tab_main, 4, row2Y, ROW_W, ROW_H, &flow_icon_battery, iconDark, NULL);
+    row_grid = makeRow(tab_main, 4, row2Y + ROW_H + ROW_GAP, ROW_W, ROW_H, &flow_icon_grid, iconDark, NULL);
 
-    label_batt_temp = lv_label_create(lv_obj_get_parent(row_batt.caption));
+    label_batt_temp = lv_label_create(lv_obj_get_parent(row_batt.icon));
     lv_obj_set_style_text_font(label_batt_temp, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_color(label_batt_temp, colorGrey(), 0);
     lv_label_set_text(label_batt_temp, "-- °C");
-    lv_obj_align_to(label_batt_temp, row_batt.caption, LV_ALIGN_OUT_RIGHT_MID, 12, 0);
+    lv_obj_align_to(label_batt_temp, row_batt.icon, LV_ALIGN_OUT_RIGHT_MID, 10, 0);
 
     // Экран тревоги поверх строк табло, на всю вкладку. Статус и шестерёнка в top layer остаются сверху.
     alarm_panel = lv_obj_create(tab_main);
