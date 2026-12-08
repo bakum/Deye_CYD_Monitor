@@ -73,7 +73,10 @@ void uiBuildSettings(lv_obj_t* tab_settings, bool showTimeout) {
     lv_obj_align(slider, LV_ALIGN_TOP_RIGHT, -10, 20);
     lv_obj_add_event_cb(slider, slider_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
-    // Settings: timeout (у мини-модуля строки нет, остальные строки остаются на своих местах)
+    // Строки ниже Timeout без неё поднимаются на её высоту, чтобы не было пустого места (мини-модуль).
+    const lv_coord_t dy = showTimeout ? 0 : -40;
+
+    // Settings: timeout (у мини-модуля строки нет)
     if (showTimeout) {
         lv_obj_t* label_to = lv_label_create(tab_settings);
         lv_label_set_text(label_to, "Timeout");
@@ -95,14 +98,14 @@ void uiBuildSettings(lv_obj_t* tab_settings, bool showTimeout) {
     // Settings: timezone
     lv_obj_t* label_tz = lv_label_create(tab_settings);
     lv_label_set_text(label_tz, "Timezone");
-    lv_obj_align(label_tz, LV_ALIGN_TOP_LEFT, 5, 105);
+    lv_obj_align(label_tz, LV_ALIGN_TOP_LEFT, 5, 105 + dy);
     lv_obj_t* dd_tz = lv_dropdown_create(tab_settings);
     lv_dropdown_set_options(dd_tz,
         "UTC-12\nUTC-11\nUTC-10\nUTC-9\nUTC-8\nUTC-7\nUTC-6\nUTC-5\nUTC-4\nUTC-3\nUTC-2\nUTC-1\n"
         "UTC\n"
         "UTC+1\nUTC+2\nUTC+3\nUTC+4\nUTC+5\nUTC+6\nUTC+7\nUTC+8\nUTC+9\nUTC+10\nUTC+11\nUTC+12\nUTC+13\nUTC+14");
     lv_obj_set_width(dd_tz, 160);
-    lv_obj_align(dd_tz, LV_ALIGN_TOP_RIGHT, -10, 95);
+    lv_obj_align(dd_tz, LV_ALIGN_TOP_RIGHT, -10, 95 + dy);
     int tz_index = TIMEZONE_HOUR + 12;
     if (tz_index < 0) tz_index = 0;
     if (tz_index > 26) tz_index = 26;
@@ -112,7 +115,7 @@ void uiBuildSettings(lv_obj_t* tab_settings, bool showTimeout) {
     // Settings: тихие часы (тревога о сети не будит экран)
     lv_obj_t* label_night = lv_label_create(tab_settings);
     lv_label_set_text(label_night, "Night");
-    lv_obj_align(label_night, LV_ALIGN_TOP_LEFT, 5, 145);
+    lv_obj_align(label_night, LV_ALIGN_TOP_LEFT, 5, 145 + dy);
     static char hours_opts[24 * 3 + 1];       // "00\n01\n...\n23"
     static char from_opts[4 + 24 * 3 + 1];    // "Off\n00\n...\n23"
     hours_opts[0] = '\0';
@@ -125,15 +128,15 @@ void uiBuildSettings(lv_obj_t* tab_settings, bool showTimeout) {
     dd_night_from = lv_dropdown_create(tab_settings);
     lv_dropdown_set_options(dd_night_from, from_opts);
     lv_obj_set_width(dd_night_from, 70);
-    lv_obj_align(dd_night_from, LV_ALIGN_TOP_RIGHT, -100, 135);
+    lv_obj_align(dd_night_from, LV_ALIGN_TOP_RIGHT, -100, 135 + dy);
     lv_dropdown_set_selected(dd_night_from, NIGHT_FROM_HOUR + 1);
     lv_obj_t* label_dash = lv_label_create(tab_settings);
     lv_label_set_text(label_dash, "-");
-    lv_obj_align(label_dash, LV_ALIGN_TOP_RIGHT, -86, 145);
+    lv_obj_align(label_dash, LV_ALIGN_TOP_RIGHT, -86, 145 + dy);
     dd_night_to = lv_dropdown_create(tab_settings);
     lv_dropdown_set_options(dd_night_to, hours_opts);
     lv_obj_set_width(dd_night_to, 70);
-    lv_obj_align(dd_night_to, LV_ALIGN_TOP_RIGHT, -10, 135);
+    lv_obj_align(dd_night_to, LV_ALIGN_TOP_RIGHT, -10, 135 + dy);
     lv_dropdown_set_selected(dd_night_to, NIGHT_TO_HOUR);
     if (NIGHT_FROM_HOUR < 0) lv_obj_add_state(dd_night_to, LV_STATE_DISABLED);
     lv_obj_add_event_cb(dd_night_from, dropdown_night_cb, LV_EVENT_VALUE_CHANGED, NULL);
