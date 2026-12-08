@@ -16,6 +16,7 @@ LV_IMG_DECLARE(flow_icon_pv);
 LV_IMG_DECLARE(flow_icon_grid);
 LV_IMG_DECLARE(flow_icon_battery);
 LV_IMG_DECLARE(flow_icon_home);
+LV_IMG_DECLARE(flow_icon_gen);
 
 /** Строка табло: иконка слева сверху, пояснение слева снизу, крупное значение справа. */
 struct MiniRow {
@@ -55,6 +56,10 @@ static const lv_coord_t CELL_W = (ROW_W - 2 * CELL_GAP) / 3;  // 101
 
 // Меньше — солнца нет, значение серое.
 static const uint32_t SOLAR_IDLE_W = 10;
+// Генератор показывается, только когда работает (как узел генератора на Flow основного).
+static const int16_t GEN_IDLE_W = 30;
+static lv_obj_t* gen_icon;   // в строке GRID между «ON» и напряжением
+static lv_obj_t* gen_label;
 
 // Мощность из сети выше «номинал инвертора − 1 kW» — красным (для 5 kW это 4 kW).
 static const int32_t GRID_HIGH_MARGIN_W = 1000;
@@ -83,9 +88,15 @@ static lv_obj_t* alarm_title;
 static lv_obj_t* alarm_since;
 static lv_obj_t* alarm_batt;
 static lv_obj_t* alarm_load;
+static lv_obj_t* alarm_gen;   // «GEN 2.40 kW», только когда генератор работает
 
 static lv_color_t colorGrey() {
     return lv_palette_main(LV_PALETTE_GREY);
+}
+
+/** Генератор: фиолетовый, как на Flow основного (оранжевым уже показано солнце). */
+static lv_color_t colorGen() {
+    return lv_palette_main(LV_PALETTE_PURPLE);
 }
 
 static lv_color_t alarmColor() {
@@ -199,6 +210,9 @@ static void updateAlarmText() {
     uint16_t homePwr = inverterGetHomePower();
     uint32_t loadTotal = (uint32_t)inverterGetLoadPower() + (homePwr > 20 ? homePwr : 0);
     lv_label_set_text(alarm_load, ("LOAD " + formatPower(loadTotal)).c_str());
+
+    int16_t genPwr = inverterGetGenPower();
+    lv_label_set_text(alarm_gen, genPwr > GEN_IDLE_W ? ("GEN " + formatPower(genPwr)).c_str() : "");
 }
 
 /** Включить экран тревоги на всё табло. Подсветку (100 %, если экран не погашен ночью) выставляет main_mini. */
@@ -270,6 +284,8 @@ static void applyStale() {
         lv_obj_set_style_text_color(r->sub, colorGrey(), 0);
     }
     lv_obj_set_style_text_color(label_batt_temp, colorGrey(), 0);
+    lv_obj_set_style_text_color(gen_label, colorGrey(), 0);
+    lv_obj_set_style_img_recolor(gen_icon, colorGrey(), 0);
 }
 
 // Строка статуса от x=5 до шестерёнки (x≈294) с запасом.
@@ -388,6 +404,21 @@ void uiMiniUpdate() {
     setValue(row_grid, String((int)(gridV + 0.5f)) + " V", gridColor);
     setSub(row_grid.sub, gridOn ? "ON" : "OFF", gridColor);
 
+    // Генератор: в строке GRID слева от напряжения, только когда работает.
+    int16_t genPwr = inverterGetGenPower();
+    if (genPwr > GEN_IDLE_W) {
+        setSub(gen_label, formatPower(genPwr), colorGen());
+        lv_obj_set_style_img_recolor(gen_icon, colorGen(), 0);
+        // Ширина напряжения и мощности меняется — выравнивание пересчитывается каждый раз.
+        lv_obj_align_to(gen_label, row_grid.value, LV_ALIGN_OUT_LEFT_MID, -14, 0);
+        lv_obj_align_to(gen_icon, gen_label, LV_ALIGN_OUT_LEFT_MID, -4, 0);
+        lv_obj_clear_flag(gen_label, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(gen_icon, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(gen_label, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(gen_icon, LV_OBJ_FLAG_HIDDEN);
+    }
+
     gridCheckState(gridV);
     updateAlarmText();
 }
@@ -442,6 +473,16 @@ void uiMiniBuild() {
     lv_label_set_text(label_batt_temp, "-- °C");
     lv_obj_align_to(label_batt_temp, row_batt.icon, LV_ALIGN_OUT_RIGHT_MID, 10, 0);
 
+    lv_obj_t* gridBox = lv_obj_get_parent(row_grid.icon);
+    gen_icon = lv_img_create(gridBox);
+    lv_img_set_src(gen_icon, &flow_icon_gen);
+    lv_obj_set_style_img_recolor_opa(gen_icon, LV_OPA_COVER, 0);
+    lv_obj_add_flag(gen_icon, LV_OBJ_FLAG_HIDDEN);
+    gen_label = lv_label_create(gridBox);
+    lv_obj_set_style_text_font(gen_label, &lv_font_montserrat_22, 0);
+    lv_label_set_text(gen_label, "");
+    lv_obj_add_flag(gen_label, LV_OBJ_FLAG_HIDDEN);
+
     // Экран тревоги поверх строк табло, на всю вкладку. Статус и шестерёнка в top layer остаются сверху.
     alarm_panel = lv_obj_create(tab_main);
     lv_obj_set_size(alarm_panel, LV_PCT(100), LV_PCT(100));
@@ -458,18 +499,19 @@ void uiMiniBuild() {
     alarm_title = lv_label_create(alarm_panel);
     lv_obj_set_style_text_font(alarm_title, &lv_font_montserrat_48, 0);
     lv_label_set_text(alarm_title, "GRID OFF");
-    lv_obj_align(alarm_title, LV_ALIGN_CENTER, 0, -50);
+    lv_obj_align(alarm_title, LV_ALIGN_CENTER, 0, -60);
 
     alarm_since = lv_label_create(alarm_panel);
     alarm_batt = lv_label_create(alarm_panel);
     alarm_load = lv_label_create(alarm_panel);
-    lv_obj_t* lines[] = {alarm_since, alarm_batt, alarm_load};
-    for (int i = 0; i < 3; i++) {
+    alarm_gen = lv_label_create(alarm_panel);
+    lv_obj_t* lines[] = {alarm_since, alarm_batt, alarm_load, alarm_gen};
+    for (int i = 0; i < 4; i++) {
         lv_obj_set_style_text_font(lines[i], &lv_font_montserrat_22, 0);
         lv_obj_set_width(lines[i], LV_PCT(100));
         lv_obj_set_style_text_align(lines[i], LV_TEXT_ALIGN_CENTER, 0);
         lv_label_set_text(lines[i], "");
-        lv_obj_align(lines[i], LV_ALIGN_CENTER, 0, -5 + i * 37);
+        lv_obj_align(lines[i], LV_ALIGN_CENTER, 0, -15 + i * 32);
     }
     lv_timer_create([](lv_timer_t* t) { alarmTick(); }, 500, NULL);
 
