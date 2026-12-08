@@ -19,6 +19,15 @@
 // Датчик освещенности
 #define CYD_LDR 34
 
+// --- ПРОШИВКА: основной монитор или мини-модуль (мини переопределяет в platformio.ini) ---
+#ifndef FW_NAME
+#define FW_NAME "Deye_Monitor"
+#endif
+// Точка доступа WiFiManager для первой настройки
+#ifndef WIFI_AP_NAME
+#define WIFI_AP_NAME "Deye_Monitor_ESP32_IoT"
+#endif
+
 // --- НАСТРОЙКИ DEYE (Значения по умолчанию) ---
 #define DEFAULT_INVERTER_IP   "192.168.1.100"
 #define DEFAULT_INVERTER_PORT 8899

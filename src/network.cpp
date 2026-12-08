@@ -57,7 +57,7 @@ bool networkSetup(NetworkStatusTextFn statusTextCallback) {
 
     int wifiRetries = 0;
     while (wifiRetries < WIFI_MAX_RETRY_LOOPS) {
-        if (s_wm->autoConnect("Deye_Monitor_ESP32_IoT")) break;
+        if (s_wm->autoConnect(WIFI_AP_NAME)) break;
         wifiRetries++;
         Serial.printf("WiFi: no connection after portal timeout, retry %d/%d\n", wifiRetries, WIFI_MAX_RETRY_LOOPS);
         if (s_statusTextFn) {

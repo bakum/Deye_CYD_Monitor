@@ -1,0 +1,434 @@
+/**
+ * Мини-модуль: табло на одном экране — нагрузка, батарея, сеть.
+ * Крупный шрифт, чтобы читалось издалека. Settings — скрытая вкладка, как у основного монитора.
+ */
+#include "ui_mini.h"
+#include "ui_settings.h"
+#include "config.h"
+#include "inverter.h"
+#include "settings.h"  // INVERTER_POWER_W — порог «много из сети»
+#include <lvgl.h>
+#include <WiFi.h>
+#include <time.h>
+
+/** Строка табло: подпись слева сверху, пояснение слева снизу, крупное значение справа. */
+struct MiniRow {
+    lv_obj_t* caption;
+    lv_obj_t* sub;
+    lv_obj_t* value;
+    lv_align_t valueAlign;  // в половинке значение прижато вниз, чтобы не наезжать на подпись
+    lv_coord_t valueY;
+};
+
+static lv_obj_t* tabview;
+static lv_obj_t* label_status;
+static lv_obj_t* btn_settings;
+static lv_obj_t* btn_back;
+static MiniRow row_load;    // первая строка, левая половина
+static MiniRow row_gridpw;  // первая строка, правая половина: мощность сети
+static MiniRow row_batt;
+static MiniRow row_grid;
+
+// Раскладка 320×240: статус сверху (~24 px), под ним три строки с зазором 2 px.
+// Первая строка разбита на две половины (LOAD | GRID), шрифт тот же 48, «kW» — в подписи.
+// В половинке значение стоит под подписью, а не рядом, поэтому первая строка выше остальных.
+static const lv_coord_t ROW_Y0 = 26;
+static const lv_coord_t ROW1_H = 80;
+static const lv_coord_t ROW_H = 64;
+static const lv_coord_t ROW_GAP = 2;
+static const lv_coord_t ROW_W = 312;
+static const lv_coord_t ROW_HALF_W = 154;
+
+// Мощность из сети выше «номинал инвертора − 1 kW» — красным (для 5 kW это 4 kW).
+static const int32_t GRID_HIGH_MARGIN_W = 1000;
+
+// Данные старше этого — значения серые, в статусе «no data».
+static const uint32_t STALE_MS = 60000;
+static bool staleShown = false;
+
+// --- Тревога: весь экран красный, пока нет сети; после возврата — 2 мин зелёный ---
+// Состояние сети меняется только по успешному ответу (uiMiniUpdate): таймаут и битый кадр
+// не значат, что света нет.
+enum GridState { GRID_UNKNOWN, GRID_ON, GRID_OFF };
+enum AlarmMode { ALARM_NONE, ALARM_GRID_OFF, ALARM_GRID_RESTORED };
+static GridState gridState = GRID_UNKNOWN;
+static AlarmMode alarmMode = ALARM_NONE;
+static uint32_t alarmStart = 0;      // millis() начала текущего режима тревоги
+static uint32_t gridOffStart = 0;    // millis() пропадания света; 0 — неизвестно (света не было уже при старте)
+static uint32_t gridOffDuration = 0; // сколько не было света, для экрана «GRID ON»
+static char gridOffClock[6] = "";    // «14:32» — когда пропал свет; пусто, если время ещё не синхронизировано
+static const uint32_t ALARM_BLINK_MS = 60000;            // первую минуту фон мигает
+static const uint32_t ALARM_RESTORED_SHOW_MS = 2 * 60000; // «GRID ON» гаснет сам через 2 мин
+static bool blinkLit = true;
+
+static lv_obj_t* alarm_panel;
+static lv_obj_t* alarm_title;
+static lv_obj_t* alarm_since;
+static lv_obj_t* alarm_batt;
+static lv_obj_t* alarm_load;
+
+static lv_color_t colorGrey() {
+    return lv_palette_main(LV_PALETTE_GREY);
+}
+
+static lv_color_t alarmColor() {
+    return lv_palette_main(alarmMode == ALARM_GRID_RESTORED ? LV_PALETTE_GREEN : LV_PALETTE_RED);
+}
+
+/** «23 min» или «1h 23m». */
+static String formatDuration(uint32_t ms) {
+    uint32_t min = ms / 60000;
+    if (min < 60) return String(min) + " min";
+    return String(min / 60) + "h " + String(min % 60) + "m";
+}
+
+static MiniRow makeRow(lv_obj_t* parent, lv_coord_t x, lv_coord_t y, lv_coord_t w, lv_coord_t h,
+                       const char* caption) {
+    lv_obj_t* box = lv_obj_create(parent);
+    lv_obj_set_size(box, w, h);
+    lv_obj_set_pos(box, x, y);
+    lv_obj_set_style_pad_all(box, 4, 0);
+    lv_obj_set_scrollbar_mode(box, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(box, LV_OBJ_FLAG_CLICKABLE);
+
+    MiniRow r;
+    r.caption = lv_label_create(box);
+    lv_obj_set_style_text_font(r.caption, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(r.caption, colorGrey(), 0);
+    lv_label_set_text(r.caption, caption);
+    lv_obj_align(r.caption, LV_ALIGN_TOP_LEFT, 2, 2);
+
+    r.sub = lv_label_create(box);
+    lv_obj_set_style_text_font(r.sub, &lv_font_montserrat_16, 0);
+    lv_label_set_text(r.sub, "");
+    lv_obj_align(r.sub, LV_ALIGN_BOTTOM_LEFT, 2, -2);
+
+    r.value = lv_label_create(box);
+    lv_obj_set_style_text_font(r.value, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_color(r.value, colorGrey(), 0);
+    lv_label_set_text(r.value, "--");
+    // В половинке значение под подписью, прижато вниз: число шире половины не помещается рядом с подписью.
+    bool half = w < ROW_W;
+    r.valueAlign = half ? LV_ALIGN_BOTTOM_RIGHT : LV_ALIGN_RIGHT_MID;
+    r.valueY = half ? 4 : 0;
+    lv_obj_align(r.value, r.valueAlign, -2, r.valueY);
+    return r;
+}
+
+/** Киловатты числом без единицы (она в подписи): «0.64», «4.01», «12.4», со знаком минус. */
+static String formatKw(int32_t w) {
+    float kw = w / 1000.0f;
+    return String(kw, abs(w) < 10000 ? 2 : 1);
+}
+
+/** Мощность: до 1 kW — в ваттах, дальше в киловаттах. */
+static String formatPower(uint32_t w) {
+    if (w < 1000) return String(w) + " W";
+    if (w < 10000) return String(w / 1000.0f, 2) + " kW";
+    return String(w / 1000.0f, 1) + " kW";
+}
+
+/** Значение справа меняет ширину — выравнивание пересчитывается после смены текста. */
+static void setValue(MiniRow& r, const String& text, lv_color_t color) {
+    lv_label_set_text(r.value, text.c_str());
+    lv_obj_set_style_text_color(r.value, color, 0);
+    lv_obj_align(r.value, r.valueAlign, -2, r.valueY);
+}
+
+static void setSub(lv_obj_t* label, const String& text, lv_color_t color) {
+    lv_label_set_text(label, text.c_str());
+    lv_obj_set_style_text_color(label, color, 0);
+}
+
+static bool isStale() {
+    uint32_t lastOk = inverterGetLastSuccessTimestamp();
+    return lastOk != 0 && millis() - lastOk > STALE_MS;
+}
+
+/** Тексты на экране тревоги: длительность, батарея, нагрузка. Раз в секунду и после ответа. */
+static void updateAlarmText() {
+    if (alarmMode == ALARM_NONE) return;
+
+    String since;
+    if (isStale()) {
+        // Старое состояние не выдаём за текущее.
+        since = "no data " + formatDuration(millis() - inverterGetLastSuccessTimestamp());
+    } else if (alarmMode == ALARM_GRID_OFF) {
+        if (gridOffStart != 0) {
+            String dur = formatDuration(millis() - gridOffStart);
+            since = gridOffClock[0] ? String("since ") + gridOffClock + "  " + dur : dur;
+        }
+    } else if (gridOffDuration != 0) {
+        since = "was off " + formatDuration(gridOffDuration);
+    }
+    lv_label_set_text(alarm_since, since.c_str());
+
+    int16_t battPwr = inverterGetBattPower();
+    String batt = "BATT " + String(inverterGetBattSOC()) + "%";
+    if (battPwr < -10) batt += "  " LV_SYMBOL_CHARGE " " + formatPower(-battPwr);
+    else if (battPwr > 10) batt += "  " LV_SYMBOL_DOWN " " + formatPower(battPwr);
+    lv_label_set_text(alarm_batt, batt.c_str());
+
+    uint16_t homePwr = inverterGetHomePower();
+    uint32_t loadTotal = (uint32_t)inverterGetLoadPower() + (homePwr > 20 ? homePwr : 0);
+    lv_label_set_text(alarm_load, ("LOAD " + formatPower(loadTotal)).c_str());
+}
+
+/** Включить экран тревоги на всё табло. Подсветку (100 %, если экран не погашен ночью) выставляет main_mini. */
+static void alarmStartMode(AlarmMode mode) {
+    alarmMode = mode;
+    alarmStart = millis();
+    blinkLit = true;
+    lv_label_set_text(alarm_title, mode == ALARM_GRID_OFF ? "GRID OFF" : "GRID ON");
+    lv_obj_set_style_bg_color(alarm_panel, alarmColor(), 0);
+    lv_obj_clear_flag(alarm_panel, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_text_color(label_status, lv_color_white(), 0);
+    updateAlarmText();
+    Serial.printf("[%lu] Alarm: %s\n", (unsigned long)millis(), mode == ALARM_GRID_OFF ? "grid OFF" : "grid restored");
+}
+
+static void alarmStop() {
+    alarmMode = ALARM_NONE;
+    lv_obj_add_flag(alarm_panel, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_local_style_prop(label_status, LV_STYLE_TEXT_COLOR, 0);  // обратно цвет темы
+    Serial.printf("[%lu] Alarm: done\n", (unsigned long)millis());
+}
+
+/** Сеть по новому успешному ответу: смена состояния включает/переключает тревогу. */
+static void gridCheckState(float gridV) {
+    GridState now = gridV < GRID_OFF_VOLTS ? GRID_OFF : GRID_ON;
+    if (now == gridState) return;
+
+    if (now == GRID_OFF) {
+        // При старте без света время пропадания неизвестно — показываем только «GRID OFF».
+        gridOffStart = (gridState == GRID_UNKNOWN) ? 0 : millis();
+        gridOffClock[0] = '\0';
+        struct tm t;
+        if (gridOffStart != 0 && getLocalTime(&t, 0))
+            snprintf(gridOffClock, sizeof(gridOffClock), "%02d:%02d", t.tm_hour, t.tm_min);
+        Serial.printf("[%lu] Grid: %s (%.1fV)\n", (unsigned long)millis(),
+                      gridState == GRID_UNKNOWN ? "OFF at start" : "LOST", gridV);
+        alarmStartMode(ALARM_GRID_OFF);
+    } else if (gridState == GRID_OFF) {
+        gridOffDuration = gridOffStart != 0 ? millis() - gridOffStart : 0;
+        Serial.printf("[%lu] Grid: RESTORED (%.1fV)\n", (unsigned long)millis(), gridV);
+        alarmStartMode(ALARM_GRID_RESTORED);
+    } else {
+        Serial.printf("[%lu] Grid: ON at start (%.1fV)\n", (unsigned long)millis(), gridV);
+    }
+    gridState = now;
+}
+
+/** Мигание первую минуту «нет сети» и автоснятие «GRID ON». Таймер LVGL 500 мс, без delay(). */
+static void alarmTick() {
+    if (alarmMode == ALARM_GRID_OFF) {
+        uint32_t elapsed = millis() - alarmStart;
+        bool lit = elapsed >= ALARM_BLINK_MS || (elapsed / 500) % 2 == 0;
+        if (lit != blinkLit) {
+            blinkLit = lit;
+            lv_obj_set_style_bg_color(alarm_panel, lit ? alarmColor() : lv_color_black(), 0);
+        }
+    } else if (alarmMode == ALARM_GRID_RESTORED && millis() - alarmStart > ALARM_RESTORED_SHOW_MS) {
+        alarmStop();
+    }
+}
+
+/** Данные устарели — значения табло серые, пока не придёт свежий ответ (uiMiniUpdate). */
+static void applyStale() {
+    if (staleShown || !isStale()) return;
+    staleShown = true;
+    MiniRow* rows[] = {&row_load, &row_gridpw, &row_batt, &row_grid};
+    for (MiniRow* r : rows) {
+        lv_obj_set_style_text_color(r->value, colorGrey(), 0);
+        lv_obj_set_style_text_color(r->sub, colorGrey(), 0);
+    }
+}
+
+/** Строка статуса: время, свежесть данных инвертора, Wi‑Fi. Таймер LVGL раз в секунду. */
+static void updateStatusBar() {
+    char timeStr[8] = "--:--";
+    struct tm t;
+    if (getLocalTime(&t, 0)) snprintf(timeStr, sizeof(timeStr), "%02d:%02d", t.tm_hour, t.tm_min);
+
+    // Значок Wi‑Fi по уровню сигнала, как у основного: зелёный > -60 dBm, оранжевый до -75, иначе красный.
+    lv_color_t wifiColor = lv_palette_main(LV_PALETTE_RED);
+    if (WiFi.status() == WL_CONNECTED) {
+        int rssi = WiFi.RSSI();
+        if (rssi > -60) wifiColor = lv_palette_main(LV_PALETTE_GREEN);
+        else if (rssi > -75) wifiColor = lv_palette_main(LV_PALETTE_ORANGE);
+    }
+
+    String inv;
+    uint32_t lastOk = inverterGetLastSuccessTimestamp();
+    if (lastOk == 0) {
+        inv = "waiting data";
+    } else {
+        uint32_t ageS = (millis() - lastOk) / 1000;
+        if (ageS < 60) inv = String(ageS) + " s ago";
+        // На красном экране тревоги красный текст не виден — там «no data» жёлтым.
+        else inv = String(alarmMode == ALARM_NONE ? "#F44336" : "#FFEB3B") + " no data " + String(ageS / 60) + " min#";
+    }
+
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%s   #%06lX %s#   %s", timeStr,
+             (unsigned long)(lv_color_to32(wifiColor) & 0xFFFFFF), LV_SYMBOL_WIFI, inv.c_str());
+    lv_label_set_text(label_status, buf);
+
+    applyStale();
+    updateAlarmText();
+}
+
+void uiMiniUpdate() {
+    staleShown = false;  // свежий ответ: цвета значений ниже выставляются заново
+
+    // Нагрузка — как узел «дом» на Flow основного: выход инвертора плюс нагрузка до инвертора по CT.
+    uint16_t loadPwr = inverterGetLoadPower();
+    uint16_t homePwr = inverterGetHomePower();
+    uint32_t loadTotal = (uint32_t)loadPwr + (homePwr > 20 ? homePwr : 0);
+    setValue(row_load, formatKw(loadTotal), lv_palette_main(LV_PALETTE_BLUE));
+
+    // Мощность сети — как на Flow основного (сетевой вход инвертора), > 0 — потребление из сети.
+    // Выше «номинал − 1 kW» — красным, отдача в сеть — зелёным.
+    int16_t gridPwr = inverterGetGridPower();
+    lv_color_t gridPwrColor = lv_palette_darken(LV_PALETTE_GREY, 4);
+    if (gridPwr > (int32_t)INVERTER_POWER_W - GRID_HIGH_MARGIN_W) gridPwrColor = lv_palette_main(LV_PALETTE_RED);
+    else if (gridPwr < -10) gridPwrColor = lv_palette_main(LV_PALETTE_GREEN);
+    setValue(row_gridpw, formatKw(gridPwr), gridPwrColor);
+
+    // Батарея: SOC цветом как дуга на вкладке Battery; мощность < 0 — заряд.
+    uint16_t soc = inverterGetBattSOC();
+    lv_color_t socColor = lv_palette_main(LV_PALETTE_GREEN);
+    if (soc < 20) socColor = lv_palette_main(LV_PALETTE_RED);
+    else if (soc < 50) socColor = lv_palette_main(LV_PALETTE_ORANGE);
+    setValue(row_batt, String(soc) + "%", socColor);
+
+    int16_t battPwr = inverterGetBattPower();
+    if (battPwr < -10)
+        setSub(row_batt.sub, String(LV_SYMBOL_CHARGE " ") + formatPower(-battPwr), lv_palette_main(LV_PALETTE_GREEN));
+    else if (battPwr > 10)
+        setSub(row_batt.sub, String(LV_SYMBOL_DOWN " ") + formatPower(battPwr), lv_palette_main(LV_PALETTE_ORANGE));
+    else
+        setSub(row_batt.sub, "idle", colorGrey());
+
+    // Сеть: напряжение; ниже GRID_OFF_VOLTS — внешней сети нет.
+    float gridV = inverterGetGridVolts();
+    bool gridOn = gridV >= GRID_OFF_VOLTS;
+    lv_color_t gridColor = lv_palette_main(gridOn ? LV_PALETTE_GREEN : LV_PALETTE_RED);
+    setValue(row_grid, String((int)(gridV + 0.5f)) + " V", gridColor);
+    setSub(row_grid.sub, gridOn ? "ON" : "OFF", gridColor);
+
+    gridCheckState(gridV);
+    updateAlarmText();
+}
+
+void uiMiniSetStatusText(const char* text) {
+    lv_label_set_text(label_status, text);
+}
+
+void uiMiniSetTab(UiMiniTab tab) {
+    lv_tabview_set_act(tabview, tab, LV_ANIM_OFF);
+    if (tab == MINI_TAB_SETTINGS) {
+        lv_obj_add_flag(btn_settings, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(btn_back, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_clear_flag(btn_settings, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(btn_back, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+bool uiMiniAlarmActive() {
+    return alarmMode != ALARM_NONE;
+}
+
+bool uiMiniIsSettings() {
+    return lv_tabview_get_tab_act(tabview) == MINI_TAB_SETTINGS;
+}
+
+void uiMiniBuild() {
+    tabview = lv_tabview_create(lv_scr_act(), LV_DIR_BOTTOM, 40);
+    lv_obj_add_flag(lv_tabview_get_tab_btns(tabview), LV_OBJ_FLAG_HIDDEN);
+    // Свайп выключен: вкладок две, случайное движение пальцем не должно открывать настройки.
+    lv_obj_clear_flag(lv_tabview_get_content(tabview), LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t* tab_main = lv_tabview_add_tab(tabview, "Main");
+    lv_obj_t* tab_settings = lv_tabview_add_tab(tabview, "Settings");
+
+    lv_obj_set_style_pad_all(tab_main, 0, 0);
+    lv_obj_clear_flag(tab_main, LV_OBJ_FLAG_SCROLLABLE);
+    row_load = makeRow(tab_main, 4, ROW_Y0, ROW_HALF_W, ROW1_H, "LOAD, kW");
+    row_gridpw = makeRow(tab_main, 4 + ROW_W - ROW_HALF_W, ROW_Y0, ROW_HALF_W, ROW1_H, "GRID, kW");
+    const lv_coord_t row2Y = ROW_Y0 + ROW1_H + ROW_GAP;
+    row_batt = makeRow(tab_main, 4, row2Y, ROW_W, ROW_H, "BATTERY");
+    row_grid = makeRow(tab_main, 4, row2Y + ROW_H + ROW_GAP, ROW_W, ROW_H, "GRID");
+
+    // Экран тревоги поверх строк табло, на всю вкладку. Статус и шестерёнка в top layer остаются сверху.
+    alarm_panel = lv_obj_create(tab_main);
+    lv_obj_set_size(alarm_panel, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_pos(alarm_panel, 0, 0);
+    lv_obj_set_style_radius(alarm_panel, 0, 0);
+    lv_obj_set_style_border_width(alarm_panel, 0, 0);
+    lv_obj_set_style_bg_opa(alarm_panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(alarm_panel, lv_color_white(), 0);
+    lv_obj_set_scrollbar_mode(alarm_panel, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_clear_flag(alarm_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(alarm_panel, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(alarm_panel, LV_OBJ_FLAG_HIDDEN);
+
+    alarm_title = lv_label_create(alarm_panel);
+    lv_obj_set_style_text_font(alarm_title, &lv_font_montserrat_48, 0);
+    lv_label_set_text(alarm_title, "GRID OFF");
+    lv_obj_align(alarm_title, LV_ALIGN_CENTER, 0, -50);
+
+    alarm_since = lv_label_create(alarm_panel);
+    alarm_batt = lv_label_create(alarm_panel);
+    alarm_load = lv_label_create(alarm_panel);
+    lv_obj_t* lines[] = {alarm_since, alarm_batt, alarm_load};
+    for (int i = 0; i < 3; i++) {
+        lv_obj_set_style_text_font(lines[i], &lv_font_montserrat_22, 0);
+        lv_obj_set_width(lines[i], LV_PCT(100));
+        lv_obj_set_style_text_align(lines[i], LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(lines[i], "");
+        lv_obj_align(lines[i], LV_ALIGN_CENTER, 0, -5 + i * 37);
+    }
+    lv_timer_create([](lv_timer_t* t) { alarmTick(); }, 500, NULL);
+
+    uiBuildSettings(tab_settings, false);
+
+    // Top layer: статус слева, шестерёнка справа, кнопка возврата — только на Settings.
+    lv_obj_t* top_layer = lv_layer_top();
+    label_status = lv_label_create(top_layer);
+    lv_obj_set_style_text_font(label_status, &lv_font_montserrat_14, 0);
+    lv_label_set_recolor(label_status, true);
+    lv_label_set_text(label_status, "Init...");
+    lv_obj_align(label_status, LV_ALIGN_TOP_LEFT, 5, 5);
+
+    btn_settings = lv_label_create(top_layer);
+    lv_obj_set_size(btn_settings, 24, 24);
+    lv_obj_align(btn_settings, LV_ALIGN_TOP_RIGHT, -2, 2);
+    lv_obj_set_style_text_align(btn_settings, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(btn_settings, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(btn_settings, colorGrey(), 0);
+    lv_obj_set_style_text_color(btn_settings, lv_palette_darken(LV_PALETTE_GREY, 3), LV_STATE_PRESSED);
+    lv_label_set_text(btn_settings, LV_SYMBOL_SETTINGS);
+    lv_obj_set_ext_click_area(btn_settings, 8);
+    lv_obj_add_flag(btn_settings, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(btn_settings, [](lv_event_t* e) { uiMiniSetTab(MINI_TAB_SETTINGS); }, LV_EVENT_CLICKED, NULL);
+
+    btn_back = lv_btn_create(top_layer);
+    lv_obj_set_size(btn_back, 40, 40);
+    lv_obj_set_style_radius(btn_back, LV_RADIUS_CIRCLE, 0);
+    lv_obj_align(btn_back, LV_ALIGN_BOTTOM_RIGHT, -6, -6);
+    lv_obj_add_event_cb(btn_back, [](lv_event_t* e) { uiMiniSetTab(MINI_TAB_MAIN); }, LV_EVENT_CLICKED, NULL);
+    lv_obj_t* label_back = lv_label_create(btn_back);
+    lv_label_set_text(label_back, LV_SYMBOL_LEFT);
+    lv_obj_center(label_back);
+
+    // Статус-строку переписывает network до подключения; таймер запускается из main_mini после WiFi.
+    uiMiniSetTab(MINI_TAB_MAIN);
+}
+
+/** Запустить ежесекундное обновление строки статуса (после подключения Wi‑Fi). */
+void uiMiniStartStatusTimer() {
+    lv_timer_create([](lv_timer_t* t) { updateStatusBar(); }, 1000, NULL);
+}
