@@ -1,5 +1,5 @@
 /**
- * RGB-светодиод на задней стороне CYD (обе прошивки): зелёный / красный / мигающий красный.
+ * RGB-светодиод на задней стороне CYD (обе прошивки): зелёный / жёлтый / красный / мигающий красный.
  * Логика инвертирована (LOW = горит), поэтому в PWM пишется 255 - яркость.
  * Мигание идёт от Ticker (задача esp_timer): работает и пока setup() ждёт Wi‑Fi, loop() не блокирует.
  */
@@ -27,6 +27,7 @@ static void ledWrite(uint8_t red, uint8_t green) {
 static void ledApply() {
     switch (ledMode) {
         case LED_GREEN:     ledWrite(0, LED_LEVEL); break;
+        case LED_YELLOW:    ledWrite(LED_LEVEL, LED_LEVEL); break;  // красный + зелёный
         case LED_RED:       ledWrite(LED_LEVEL, 0); break;
         case LED_RED_BLINK: ledWrite(blinkLit ? LED_LEVEL : 0, 0); break;
         default:            ledWrite(0, 0); break;
@@ -63,10 +64,27 @@ LedMode ledGetMode() { return ledMode; }
 
 static const uint32_t LED_STALE_MS = 60000;  // как «INV!» в статус-баре: ответа нет дольше минуты
 
+// Дом питается от батареи: разряд выше BATT_DRAIN_ON_W держится BATT_DRAIN_HOLD_MS (короткие
+// всплески при скачке нагрузки не считаются). Снимается, когда разряд упал ниже BATT_DRAIN_OFF_W.
+static uint32_t drainSince = 0;   // с какого момента разряд выше порога, 0 — нет
+static bool battDrain = false;
+
+static void battDrainCheck(int battPower) {
+    if (battPower > BATT_DRAIN_ON_W) {
+        if (drainSince == 0) drainSince = millis();
+        if (millis() - drainSince >= BATT_DRAIN_HOLD_MS) battDrain = true;
+    } else {
+        drainSince = 0;
+        if (battPower < BATT_DRAIN_OFF_W) battDrain = false;
+    }
+}
+
 void ledUpdate() {
     uint32_t lastOk = inverterGetLastSuccessTimestamp();
     float v = inverterGetGridVolts();
     int p = abs((int)inverterGetGridPower());  // экспорт в сеть — тоже сеть подключена
+    int bp = inverterGetBattPower();            // signed: > 0 — разряд
+    battDrainCheck(bp);
     LedMode mode;
     if (lastOk == 0 || millis() - lastOk > LED_STALE_MS) {
         mode = LED_RED_BLINK;
@@ -74,11 +92,14 @@ void ledUpdate() {
         mode = LED_RED;
     } else if (v > GRID_HIGH_VOLTS && p < GRID_IDLE_WATTS) {
         mode = LED_RED;  // перенапряжение: инвертор отключился от сети и из неё не берёт
+    } else if (battDrain) {
+        mode = LED_YELLOW;  // свет есть, но дом питается от батареи
     } else {
         mode = LED_GREEN;
     }
     if (mode == ledMode) return;
     ledSetMode(mode);
-    Serial.printf("[%lu] LED: %s (%.1fV, %dW)\n", (unsigned long)millis(),
-                  mode == LED_GREEN ? "green" : mode == LED_RED ? "red" : "blink", v, p);
+    Serial.printf("[%lu] LED: %s (%.1fV, grid %dW, batt %dW)\n", (unsigned long)millis(),
+                  mode == LED_GREEN ? "green" : mode == LED_YELLOW ? "yellow" : mode == LED_RED ? "red" : "blink",
+                  v, p, bp);
 }

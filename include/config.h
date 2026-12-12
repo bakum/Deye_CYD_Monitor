@@ -48,6 +48,11 @@
 // инвертор отключился от сети по перенапряжению, светодиод красный.
 #define GRID_HIGH_VOLTS 245.0f
 #define GRID_IDLE_WATTS 20
+// Жёлтый: свет есть, но батарея разряжается сильнее BATT_DRAIN_ON_W дольше BATT_DRAIN_HOLD_MS.
+// Снимается, когда разряд ниже BATT_DRAIN_OFF_W (гистерезис, чтобы не мигало на пороге).
+#define BATT_DRAIN_ON_W     100
+#define BATT_DRAIN_OFF_W    50
+#define BATT_DRAIN_HOLD_MS  30000
 // Яркость RGB-светодиода 0..255 (около 20 %)
 #define LED_LEVEL 50
 
