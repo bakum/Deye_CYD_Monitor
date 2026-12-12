@@ -10,6 +10,7 @@
 #include "ui.h"
 #include "network.h"
 #include "inverter.h"
+#include "led.h"
 #include <lvgl.h>
 
 const int BOOT_BTN_PIN = 0;
@@ -147,6 +148,7 @@ static void gridCheckState() {
 
 void setup() {
     Serial.begin(115200);
+    ledInit();  // сразу мигает красным: связи с инвертором ещё нет
     pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
     Serial.println("BOOT btn: GPIO0, hold ~0.8s -> Settings");
 
@@ -206,6 +208,7 @@ void loop() {
 
     inverterHandleResponse();
     gridCheckState();
+    ledUpdate();
     alarmCheck();
     networkCheckReconnect();
 

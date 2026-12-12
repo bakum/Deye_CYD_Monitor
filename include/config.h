@@ -44,6 +44,13 @@
 // Напряжение сети ниже 10 V — внешней сети нет: красная опора на Flow, тревога во сне.
 #define GRID_OFF_VOLTS 10.0f
 
+// Светодиод (основной монитор): выше GRID_HIGH_VOLTS и |мощность сети| < GRID_IDLE_WATTS —
+// инвертор отключился от сети по перенапряжению, светодиод красный.
+#define GRID_HIGH_VOLTS 245.0f
+#define GRID_IDLE_WATTS 20
+// Яркость RGB-светодиода 0..255 (около 20 %)
+#define LED_LEVEL 50
+
 // Тихие часы: с NIGHT_FROM до NIGHT_TO (часы 0..23) тревога о сети не будит экран.
 // -1 в NIGHT_FROM — тихие часы выключены.
 #define DEFAULT_NIGHT_FROM_HOUR -1

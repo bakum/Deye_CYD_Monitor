@@ -12,6 +12,7 @@
 #include "network.h"
 #include "inverter.h"
 #include "ui_mini.h"
+#include "led.h"
 
 const int BOOT_BTN_PIN = 0;
 const uint32_t BOOT_LONG_PRESS_MS = 800;
@@ -76,6 +77,7 @@ static void applyBacklight() {
 
 void setup() {
     Serial.begin(115200);
+    ledInit();  // сразу мигает красным: связи с инвертором ещё нет
     pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
     Serial.printf("%s: BOOT hold ~0.8s -> Settings\n", FW_NAME);
 
@@ -128,6 +130,7 @@ void loop() {
     nightCheck();
     inverterHandleResponse();
     applyBacklight();  // после ответа: тревога могла начаться или закончиться
+    ledUpdate();       // светодиод горит всегда, и ночью тоже
     networkCheckReconnect();
 
     // Таймаут ответа: обязательно inverterStopClient(), иначе isRequestSent не сбросится и опрос встанет.

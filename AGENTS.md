@@ -8,7 +8,7 @@
 
 В проекте **две прошивки** на одной и той же плате:
 - **основной монитор** (env `cyd`): вкладки Flow, Battery, Grid, Solar, Settings;
-- **мини-модуль** (env `cyd_mini`): табло для другой комнаты (нагрузка, мощность сети и солнце в первой строке из трёх ячеек, заряд и температура батареи, напряжение сети), красный экран на весь дисплей при отключении света, ночью гаснет. Сам опрашивает тот же логгер. Общие модули: display, touch, network, inverter, settings, ui_settings.
+- **мини-модуль** (env `cyd_mini`): табло для другой комнаты (нагрузка, мощность сети и солнце в первой строке из трёх ячеек, заряд и температура батареи, напряжение сети), красный экран на весь дисплей при отключении света, ночью гаснет. Сам опрашивает тот же логгер. Общие модули: display, touch, network, inverter, settings, ui_settings, led.
 
 **Только однофазные гибриды Deye (серия LP1).** Трёхфазные (LP3/HP3) будут отдельной прошивкой. В этот проект поддержку трёх фаз, профили инверторов и вторую карту регистров не добавлять.
 
@@ -28,6 +28,7 @@
 | `src/inverter.cpp` | кадр Solarman V5, разбор ответа, данные инвертора | `inverterRequestData`, `inverterHandleResponse`, геттеры `inverterGet*` |
 | `src/settings.cpp` | NVS (Preferences), глобальные настройки (`INVERTER_IP`, `INVERTER_SN`, `INVERTER_SLAVE_ID`, `TIMEZONE_HOUR`, `DST_ENABLED`, `SCREEN_TIMEOUT_MIN`…) | `settingsLoad`, `settingsSave*` |
 | `src/ui.cpp` | LVGL TabView: Flow (схема потоков), Battery, Grid, Solar, Settings (скрыта в таббаре), статус-бар | `uiBuild`, `uiUpdate`, `uiUpdateStatusBar` |
+| `src/led.cpp` | обе прошивки: RGB-светодиод на задней стороне (LEDC каналы 1–2, мигание от `Ticker`), цвет по последнему успешному ответу | `ledInit`, `ledUpdate` |
 | `src/ui_settings.cpp` | экран Settings, общий для обеих прошивок: Brightness, Timeout (только у основного), Timezone, Night, Reboot, Reset WiFi | `uiBuildSettings(tab, showTimeout)` |
 | `src/mini/main_mini.cpp` | мини: `setup()`/`loop()`, BOOT, таймаут запроса, опрос 15 с (ночью 30 с), ночь, подсветка в одном месте | `isNightNow`, `nightCheck`, `applyBacklight` |
 | `src/mini/ui_mini.cpp` | мини: табло из трёх строк, скрытая Settings, экран тревоги «GRID OFF» / «GRID ON», серые значения при старых данных | `uiMiniBuild`, `uiMiniUpdate`, `gridCheckState`, `alarmTick` |
