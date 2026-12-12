@@ -62,7 +62,9 @@ void ledSetMode(LedMode mode) {
 
 LedMode ledGetMode() { return ledMode; }
 
-static const uint32_t LED_STALE_MS = 60000;  // как «INV!» в статус-баре: ответа нет дольше минуты
+// Ответа нет дольше 90 с. Во сне опрос раз в 30 с: один потерянный ответ (промежуток ~60 с)
+// ещё не считается потерей связи.
+static const uint32_t LED_STALE_MS = 90000;
 
 // Дом питается от батареи: разряд выше BATT_DRAIN_ON_W держится BATT_DRAIN_HOLD_MS (короткие
 // всплески при скачке нагрузки не считаются). Снимается, когда разряд упал ниже BATT_DRAIN_OFF_W.
