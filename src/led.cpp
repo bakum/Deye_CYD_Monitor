@@ -1,5 +1,6 @@
 /**
- * RGB-светодиод на задней стороне CYD (обе прошивки): зелёный / жёлтый / красный / мигающий красный.
+ * RGB-светодиод на задней стороне CYD (обе прошивки): зелёный / жёлтый / красный / мигающий красный /
+ * красный «пульс» и частое мигание (низкий заряд без света).
  * Логика инвертирована (LOW = горит), поэтому в PWM пишется 255 - яркость.
  * Мигание идёт от Ticker (задача esp_timer): работает и пока setup() ждёт Wi‑Fi, loop() не блокирует.
  */
@@ -8,15 +9,19 @@
 #include "config.h"
 #include "led.h"
 #include "inverter.h"
+#include "batt_low.h"
 
 // Канал LEDC 0 занят подсветкой дисплея (display.cpp)
 static const uint8_t LED_CH_RED = 1;
 static const uint8_t LED_CH_GREEN = 2;
-static const uint32_t LED_BLINK_HALF_MS = 500;
+// Ticker тикает раз в 125 мс, рисунки мигания считаются в тиках:
+// RED_BLINK — 4 тика горит / 4 нет (0,5 с), RED_PULSE — гаснет на 1 тик из 8 (раз в секунду),
+// RED_FAST — меняется каждый тик (4 раза в секунду).
+static const uint32_t LED_TICK_MS = 125;
 
 static Ticker blinkTicker;
 static volatile LedMode ledMode = LED_RED_BLINK;
-static volatile bool blinkLit = true;  // фаза мигания: горит
+static volatile uint8_t tickCount = 0;  // тики с начала текущего режима
 
 static void ledWrite(uint8_t red, uint8_t green) {
     ledcWrite(LED_CH_RED, 255 - red);
@@ -25,18 +30,22 @@ static void ledWrite(uint8_t red, uint8_t green) {
 
 /** Выставить цвет по текущему режиму и фазе мигания. */
 static void ledApply() {
+    uint8_t t = tickCount;
     switch (ledMode) {
         case LED_GREEN:     ledWrite(0, LED_LEVEL); break;
-        case LED_YELLOW:    ledWrite(LED_LEVEL, LED_LEVEL); break;  // красный + зелёный
+        case LED_YELLOW:    ledWrite(LED_LEVEL, LED_YELLOW_GREEN); break;  // красный + немного зелёного
         case LED_RED:       ledWrite(LED_LEVEL, 0); break;
-        case LED_RED_BLINK: ledWrite(blinkLit ? LED_LEVEL : 0, 0); break;
+        case LED_RED_BLINK: ledWrite((t / 4) % 2 == 0 ? LED_LEVEL : 0, 0); break;
+        case LED_RED_PULSE: ledWrite(t % 8 != 7 ? LED_LEVEL : 0, 0); break;
+        case LED_RED_FAST:  ledWrite(t % 2 == 0 ? LED_LEVEL : 0, 0); break;
         default:            ledWrite(0, 0); break;
     }
 }
 
 static void blinkTick() {
-    if (ledMode != LED_RED_BLINK) return;
-    blinkLit = !blinkLit;
+    LedMode m = ledMode;
+    if (m != LED_RED_BLINK && m != LED_RED_PULSE && m != LED_RED_FAST) return;
+    tickCount = tickCount + 1;
     ledApply();
 }
 
@@ -48,15 +57,15 @@ void ledInit() {
     ledcAttachPin(CYD_LED_RED, LED_CH_RED);
     ledcAttachPin(CYD_LED_GREEN, LED_CH_GREEN);
     ledMode = LED_RED_BLINK;
-    blinkLit = true;
+    tickCount = 0;
     ledApply();
-    blinkTicker.attach_ms(LED_BLINK_HALF_MS, blinkTick);
+    blinkTicker.attach_ms(LED_TICK_MS, blinkTick);
 }
 
 void ledSetMode(LedMode mode) {
     if (mode == ledMode) return;
     ledMode = mode;
-    blinkLit = true;
+    tickCount = 0;  // новый рисунок начинается с «горит»
     ledApply();
 }
 
@@ -90,6 +99,10 @@ void ledUpdate() {
     LedMode mode;
     if (lastOk == 0 || millis() - lastOk > LED_STALE_MS) {
         mode = LED_RED_BLINK;
+    } else if (battLowGetLevel() == 2) {
+        mode = LED_RED_FAST;   // света нет, заряд ≤ BATT_LOW_CRIT_SOC
+    } else if (battLowGetLevel() == 1) {
+        mode = LED_RED_PULSE;  // света нет, заряд ≤ BATT_LOW_WARN_SOC
     } else if (v < GRID_OFF_VOLTS) {
         mode = LED_RED;
     } else if (v > GRID_HIGH_VOLTS && p < GRID_IDLE_WATTS) {
@@ -101,7 +114,7 @@ void ledUpdate() {
     }
     if (mode == ledMode) return;
     ledSetMode(mode);
-    Serial.printf("[%lu] LED: %s (%.1fV, grid %dW, batt %dW)\n", (unsigned long)millis(),
-                  mode == LED_GREEN ? "green" : mode == LED_YELLOW ? "yellow" : mode == LED_RED ? "red" : "blink",
-                  v, p, bp);
+    static const char* const names[] = {"off", "green", "yellow", "red", "blink", "pulse", "fast"};
+    Serial.printf("[%lu] LED: %s (%.1fV, grid %dW, batt %dW, SOC %u%%)\n", (unsigned long)millis(),
+                  names[mode], v, p, bp, inverterGetBattSOC());
 }

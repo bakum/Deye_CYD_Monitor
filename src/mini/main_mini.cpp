@@ -13,6 +13,7 @@
 #include "inverter.h"
 #include "ui_mini.h"
 #include "led.h"
+#include "batt_low.h"
 
 const int BOOT_BTN_PIN = 0;
 const uint32_t BOOT_LONG_PRESS_MS = 800;
@@ -130,6 +131,7 @@ void loop() {
     nightCheck();
     inverterHandleResponse();
     applyBacklight();  // после ответа: тревога могла начаться или закончиться
+    battLowUpdate();
     ledUpdate();       // светодиод горит всегда, и ночью тоже
     networkCheckReconnect();
 

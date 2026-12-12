@@ -53,8 +53,16 @@
 #define BATT_DRAIN_ON_W     100
 #define BATT_DRAIN_OFF_W    50
 #define BATT_DRAIN_HOLD_MS  30000
+// Низкий заряд при отключённом свете (batt_low.cpp). Инвертор отключает батарею на 10 %,
+// «Low battery» у него на 18 %: предупреждение 20 %, критично 15 %. Сброс — на BATT_LOW_HYST выше порога.
+#define BATT_LOW_WARN_SOC   20
+#define BATT_LOW_CRIT_SOC   15
+#define BATT_LOW_HYST       3
 // Яркость RGB-светодиода 0..255 (около 20 %)
 #define LED_LEVEL 50
+// Зелёная составляющая жёлтого: зелёный кристалл на глаз ярче красного, при равных долях
+// жёлтый уходит в зелень. Меньше — оранжевее, больше — зеленее.
+#define LED_YELLOW_GREEN 12
 
 // Тихие часы: с NIGHT_FROM до NIGHT_TO (часы 0..23) тревога о сети не будит экран.
 // -1 в NIGHT_FROM — тихие часы выключены.

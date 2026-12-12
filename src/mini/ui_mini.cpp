@@ -6,6 +6,7 @@
 #include "ui_settings.h"
 #include "config.h"
 #include "inverter.h"
+#include "batt_low.h"
 #include "settings.h"  // INVERTER_POWER_W — порог «много из сети»
 #include <lvgl.h>
 #include <WiFi.h>
@@ -82,6 +83,10 @@ static char gridOffClock[6] = "";    // «14:32» — когда пропал с
 static const uint32_t ALARM_BLINK_MS = 60000;            // первую минуту фон мигает
 static const uint32_t ALARM_RESTORED_SHOW_MS = 2 * 60000; // «GRID ON» гаснет сам через 2 мин
 static bool blinkLit = true;
+// Низкий заряд без света (batt_low): строка BATT жёлтая (≤ 20 %), мигает (≤ 15 %); на каждом
+// новом пороге панель «GRID OFF» снова мигает минуту. Красный текст на красной панели не виден.
+static uint8_t battAlarmLevel = 0;  // уровень, на который экран уже отреагировал
+static bool battTextLit = true;     // фаза мигания строки BATT
 
 static lv_obj_t* alarm_panel;
 static lv_obj_t* alarm_title;
@@ -206,6 +211,8 @@ static void updateAlarmText() {
     if (battPwr < -10) batt += "  " LV_SYMBOL_CHARGE " " + formatPower(-battPwr);
     else if (battPwr > 10) batt += "  " LV_SYMBOL_DOWN " " + formatPower(battPwr);
     lv_label_set_text(alarm_batt, batt.c_str());
+    lv_obj_set_style_text_color(alarm_batt,
+                                battLowGetLevel() > 0 ? lv_palette_main(LV_PALETTE_YELLOW) : lv_color_white(), 0);
 
     uint16_t homePwr = inverterGetHomePower();
     uint32_t loadTotal = (uint32_t)inverterGetLoadPower() + (homePwr > 20 ? homePwr : 0);
@@ -260,8 +267,31 @@ static void gridCheckState(float gridV) {
     gridState = now;
 }
 
+/** Низкий заряд: новый порог — панель снова мигает минуту; ≤ 15 % — мигает строка BATT. */
+static void battAlarmTick() {
+    uint8_t lvl = battLowGetLevel();
+    if (lvl != battAlarmLevel) {
+        bool rising = lvl > battAlarmLevel;
+        battAlarmLevel = lvl;
+        updateAlarmText();  // цвет строки BATT
+        if (rising && alarmMode == ALARM_GRID_OFF) {
+            alarmStart = millis();
+            blinkLit = true;
+            lv_obj_set_style_bg_color(alarm_panel, alarmColor(), 0);
+            Serial.printf("[%lu] Alarm: batt %d%%, blink again\n", (unsigned long)millis(),
+                          lvl == 2 ? BATT_LOW_CRIT_SOC : BATT_LOW_WARN_SOC);
+        }
+    }
+    bool lit = battAlarmLevel < 2 || !battTextLit;  // тик раз в 500 мс — переключаем фазу каждый тик
+    if (lit != battTextLit) {
+        battTextLit = lit;
+        lv_obj_set_style_text_opa(alarm_batt, lit ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    }
+}
+
 /** Мигание первую минуту «нет сети» и автоснятие «GRID ON». Таймер LVGL 500 мс, без delay(). */
 static void alarmTick() {
+    battAlarmTick();
     if (alarmMode == ALARM_GRID_OFF) {
         uint32_t elapsed = millis() - alarmStart;
         bool lit = elapsed >= ALARM_BLINK_MS || (elapsed / 500) % 2 == 0;
