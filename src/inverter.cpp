@@ -113,6 +113,41 @@ static const char* checkPlausibility(const InverterSample& s) {
     return nullptr;
 }
 
+/**
+ * Логгер сам присылает служебные кадры V5 (14 байт, примерно раз в 120 с), отдельно или склеенными
+ * с ответом в одном буфере — до или после него. Разбираем буфер на кадры по полю длины:
+ * кадр V5 — A5, длина данных (2 байта LE), код управления (2 байта LE), seq (2), SN логгера (4),
+ * данные, контрольная сумма, 15; всего 13 + длина данных. Ответ на Modbus-запрос — код 0x1510,
+ * остальные кадры печатаем и не разбираем.
+ * Возвращает длину того, что разбирать дальше: первый кадр-ответ, перенесённый в начало буфера;
+ * 0 — были только служебные кадры; иначе остаток буфера для обычных проверок.
+ */
+static int extractResponseFrame(uint8_t* buf, int len) {
+    int pos = 0;
+    int respStart = -1, respLen = 0;
+    while (len - pos >= 13 && buf[pos] == 0xA5) {
+        int frameLen = 13 + (buf[pos + 1] | (buf[pos + 2] << 8));
+        if (frameLen > len - pos || buf[pos + frameLen - 1] != 0x15) break;
+        bool isResponse = buf[pos + 3] == 0x10 && buf[pos + 4] == 0x15;
+        if (isResponse && respStart < 0) {
+            respStart = pos;
+            respLen = frameLen;
+        } else {
+            Serial.printf("[%lu] Logger frame ignored (code 0x%02X%02X, %d bytes): ", (unsigned long)millis(),
+                          buf[pos + 4], buf[pos + 3], frameLen);
+            for (int i = 0; i < frameLen; i++) Serial.printf("%02X ", buf[pos + i]);
+            Serial.println();
+        }
+        pos += frameLen;
+    }
+    if (respStart >= 0) {
+        memmove(buf, buf + respStart, respLen);
+        return respLen;
+    }
+    if (pos > 0) memmove(buf, buf + pos, len - pos);
+    return len - pos;
+}
+
 /** Отбросить кадр: закрыть соединение, старые значения на экране остаются. */
 static void dropFrame(const char* reason) {
     Serial.printf("[%lu] Frame dropped: %s\n", (unsigned long)millis(), reason);
@@ -210,8 +245,15 @@ void inverterHandleResponse() {
         }
     }
 
+    // Только служебный кадр логгера: соединение не закрываем, ответ на запрос (если он отправлен)
+    // ждём дальше — до REQUEST_TIMEOUT_MS в loop().
+    len = extractResponseFrame(buffer, len);
+    if (len == 0) return;
+
     if (len < 20) {
-        Serial.printf("Response too short: %d bytes\n", len);
+        Serial.printf("Response too short: %d bytes: ", len);
+        for (int i = 0; i < len; i++) Serial.printf("%02X ", buffer[i]);
+        Serial.println();
         client.stop();
         isRequestSent = false;
         if (s_showLoader) s_showLoader(false);
