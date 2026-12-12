@@ -61,7 +61,7 @@ static const int16_t GEN_IDLE_W = 30;
 static lv_obj_t* gen_icon;   // в строке GRID между «ON» и напряжением
 static lv_obj_t* gen_label;
 
-// Мощность из сети выше «номинал инвертора − 1 kW» — красным (для 5 kW это 4 kW).
+// Мощность из сети и нагрузка выше «номинал инвертора − 1 kW» — красным (для 5 kW это 4 kW).
 static const int32_t GRID_HIGH_MARGIN_W = 1000;
 
 // Данные старше этого — значения серые, в статусе «no data».
@@ -362,7 +362,10 @@ void uiMiniUpdate() {
     uint16_t loadPwr = inverterGetLoadPower();
     uint16_t homePwr = inverterGetHomePower();
     uint32_t loadTotal = (uint32_t)loadPwr + (homePwr > 20 ? homePwr : 0);
-    setValue(row_load, formatKw(loadTotal), lv_palette_main(LV_PALETTE_BLUE));
+    // Как мощность сети ниже: выше «номинал − 1 kW» — красным, инвертор близок к пределу.
+    lv_color_t loadColor = lv_palette_main(LV_PALETTE_BLUE);
+    if ((int32_t)loadTotal > (int32_t)INVERTER_POWER_W - GRID_HIGH_MARGIN_W) loadColor = lv_palette_main(LV_PALETTE_RED);
+    setValue(row_load, formatKw(loadTotal), loadColor);
 
     // Мощность сети — как на Flow основного (сетевой вход инвертора), > 0 — потребление из сети.
     // Выше «номинал − 1 kW» — красным, отдача в сеть — зелёным.
