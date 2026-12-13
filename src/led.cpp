@@ -105,10 +105,10 @@ void ledUpdate() {
         mode = LED_RED_PULSE;  // света нет, заряд ≤ BATT_LOW_WARN_SOC
     } else if (v < GRID_OFF_VOLTS) {
         mode = LED_RED;
-    } else if (v > GRID_HIGH_VOLTS && p < GRID_IDLE_WATTS) {
-        mode = LED_RED;  // перенапряжение: инвертор отключился от сети и из неё не берёт
     } else if (battDrain) {
-        mode = LED_YELLOW;  // свет есть, но дом питается от батареи
+        mode = LED_YELLOW;  // свет есть, но дом питается от батареи (в том числе при перенапряжении)
+    } else if (v > GRID_HIGH_VOLTS && p < GRID_IDLE_WATTS) {
+        mode = LED_RED;  // перенапряжение без разряда батареи (днём от солнца): инвертор не берёт из сети
     } else {
         mode = LED_GREEN;
     }
