@@ -72,6 +72,7 @@ static lv_obj_t* label_flow_grid_volts;
 static lv_obj_t* label_flow_pv_day;
 static lv_obj_t* label_flow_grid_day;
 static lv_obj_t* label_flow_load_day;
+static lv_obj_t* label_flow_runtime;  // «~3 h 40 min to 10%» внизу, только при разряде батареи
 static lv_obj_t* flow_mix_arc;        // кольцо в центре: фон «сеть», заполнение PV + батарея + генератор
 static lv_obj_t* flow_mix_arc_batt;   // поверх: заполнение PV + разряд батареи
 static lv_obj_t* flow_mix_arc_pv;     // поверх: заполнение PV
@@ -332,6 +333,58 @@ static lv_obj_t* flowMakeNote(lv_obj_t* parent, lv_coord_t x, lv_coord_t y, lv_t
     return label;
 }
 
+// Прогноз времени работы от батареи. Мощность разряда сглаживается (~5 мин), чтобы
+// кратковременная нагрузка (чайник) не дёргала прогноз. Ответы приходят неравномерно
+// (5 с, 30 с во сне, плюс ответы на запросы мини), поэтому вес сглаживания зависит от времени.
+static const uint32_t FLOW_RUNTIME_TAU_MS = 300000;
+static const uint32_t FLOW_RUNTIME_GAP_MS = 600000;  // дольше без данных — сглаживание заново
+static float flow_runtime_avg_w = 0;                  // 0 — разряда не было, начать заново
+static uint32_t flow_runtime_last_ms = 0;
+
+static void flowUpdateRuntime(uint16_t soc, int16_t battPwr) {
+    if (battPwr <= FLOW_BATT_DISCHARGE_IDLE_W) {
+        flow_runtime_avg_w = 0;
+        lv_obj_add_flag(label_flow_runtime, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    uint32_t now = millis();
+    uint32_t dt = now - flow_runtime_last_ms;
+    flow_runtime_last_ms = now;
+    if (flow_runtime_avg_w <= 0 || dt > FLOW_RUNTIME_GAP_MS)
+        flow_runtime_avg_w = battPwr;
+    else
+        flow_runtime_avg_w += (battPwr - flow_runtime_avg_w) * (float)dt / (float)(FLOW_RUNTIME_TAU_MS + dt);
+
+    // Ёмкость и порог из инвертора; пока не прочитаны — константы из config.h.
+    // SOC отключения действует только в режиме «по ёмкости», в режиме по напряжению — константа.
+    float capacityWh = BATT_CAPACITY_WH;
+    uint16_t cutoff = BATT_CUTOFF_SOC;
+    if (inverterHasBattConfig()) {
+        capacityWh = inverterGetBattCapacityAh() * BATT_NOMINAL_V;
+        if (inverterGetBattOperMode() == BATT_OPER_MODE_SOC) cutoff = inverterGetBattShutdownSoc();
+    }
+    float leftWh = soc > cutoff ? capacityWh * (soc - cutoff) / 100.0f : 0.0f;
+    uint32_t minutes = (uint32_t)(leftWh * 60.0f / flow_runtime_avg_w);
+
+    String text;
+    if (minutes >= 24 * 60) {
+        text = "> 24 h";
+    } else if (minutes >= 60) {
+        uint32_t m = (minutes + 5) / 10 * 10;   // больше часа — шаг 10 минут
+        text = String("~") + String(m / 60) + " h " + String(m % 60) + " min";
+    } else {
+        text = String("~") + String(minutes) + " min";
+    }
+    text += " to " + String(cutoff) + "%";
+    lv_label_set_text(label_flow_runtime, text.c_str());
+
+    lv_color_t color = lv_palette_main(LV_PALETTE_GREY);
+    if (minutes < 60) color = lv_palette_main(LV_PALETTE_RED);
+    else if (minutes < 120) color = colorOrangeText();
+    lv_obj_set_style_text_color(label_flow_runtime, color, 0);
+    lv_obj_clear_flag(label_flow_runtime, LV_OBJ_FLAG_HIDDEN);
+}
+
 /** Кольцо 52×52 в центре Flow: полный круг, отсчёт сверху по часовой, доли 0..1000. */
 static lv_obj_t* flowMakeMixArc(lv_obj_t* parent, lv_color_t indicator) {
     lv_obj_t* arc = lv_arc_create(parent);
@@ -434,6 +487,18 @@ static void buildFlowTab(lv_obj_t* tab) {
     lv_obj_set_width(label_flow_batt_temp, 60);   // не залезать на шестерёнку (x 140..180)
     lv_label_set_text(label_flow_batt_temp, "-- °C");
     flowMakeTapTarget(label_flow_batt_temp, UI_TAB_BATTERY);
+
+    // Прогноз времени работы от батареи: нижняя полоса во всю ширину (под температурой батареи
+    // свободно с y ≈ 190), видна только при разряде — обновляется в flowUpdateRuntime.
+    label_flow_runtime = lv_label_create(tab);
+    lv_obj_set_width(label_flow_runtime, 320);
+    lv_obj_set_pos(label_flow_runtime, 0, 196);
+    lv_obj_set_style_text_align(label_flow_runtime, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(label_flow_runtime, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(label_flow_runtime, lv_palette_main(LV_PALETTE_GREY), 0);
+    lv_label_set_text(label_flow_runtime, "");
+    lv_obj_add_flag(label_flow_runtime, LV_OBJ_FLAG_HIDDEN);
+    flowMakeTapTarget(label_flow_runtime, UI_TAB_BATTERY);
 
     // Центр: кольцо-диаграмма источников энергии за сутки (обновляется в uiUpdate):
     // янтарный — PV, бирюзовый — разряд батареи, фиолетовый — генератор, тёмно-красный — куплено из сети.
@@ -966,6 +1031,7 @@ void uiUpdate() {
         flowSetGauge(gauge_batt, battPwr, idle);
         flowSetLink(flow_batt, 0, "", idle);
     }
+    flowUpdateRuntime(soc, battPwr);
 
     // Нагрузка как на панели Deye: UPS + нагрузка до инвертора (Home).
     // Home учитывается от 20 W: внешний CT даёт смещение ~9 W без нагрузки.

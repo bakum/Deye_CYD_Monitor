@@ -59,6 +59,12 @@
 #define BATT_LOW_WARN_SOC   20
 #define BATT_LOW_CRIT_SOC   15
 #define BATT_LOW_HYST       3
+// Прогноз времени работы от батареи внизу Flow (только при разряде). Ёмкость и SOC отключения
+// читаются из инвертора (регистры 204, 217); пока не прочитаны — значения ниже (2 × 5 kWh, 10 %).
+// Ёмкость в Ah переводится в Wh по номинальному напряжению LiFePO4 16S.
+#define BATT_CAPACITY_WH    10000
+#define BATT_CUTOFF_SOC     10
+#define BATT_NOMINAL_V      51.2f
 // Яркость RGB-светодиода 0..255 (около 20 %)
 #define LED_LEVEL 50
 // Зелёная составляющая жёлтого: зелёный кристалл на глаз ярче красного, при равных долях
@@ -84,6 +90,16 @@
     // раз в GEN_ENERGY_INTERVAL_MS вместо очередного опроса блока.
     const uint16_t ADDR_DAY_GEN_ENERGY  = 62;   // от генератора (порт GEN) за сутки, /10 kWh
     const uint32_t GEN_ENERGY_INTERVAL_MS = 60000;
+
+    // Настройки батареи (вне блока): 204..217 одним запросом вместо очередного опроса блока.
+    // Раз в час; пока не прочитаны — повтор раз в 5 минут.
+    const uint16_t ADDR_BATT_CAPACITY_AH  = 204;  // ёмкость батареи, Ah
+    const uint16_t ADDR_BATT_OPER_MODE    = 213;  // режим батареи: 0 по напряжению, 1 по ёмкости (%), 2 без батареи
+    const uint16_t BATT_OPER_MODE_SOC     = 1;    // проверено на инверторе: Batt Shutdown в %, в регистре 1
+    const uint16_t ADDR_BATT_SHUTDOWN_SOC = 217;  // SOC отключения батареи, %
+    const uint16_t BATT_CFG_LEN = ADDR_BATT_SHUTDOWN_SOC - ADDR_BATT_CAPACITY_AH + 1;
+    const uint32_t BATT_CFG_INTERVAL_MS = 3600000;
+    const uint32_t BATT_CFG_RETRY_MS    = 300000;
 
     const uint16_t ADDR_DAY_PV_ENERGY   = 108;
     const uint16_t ADDR_PV1_VOLTAGE     = 109;

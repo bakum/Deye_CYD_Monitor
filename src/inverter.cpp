@@ -9,8 +9,11 @@ static uint32_t lastUpdate = 0;
 static bool isRequestSent = false;
 static uint32_t requestTimestamp = 0;
 static uint32_t lastSuccessTimestamp = 0;
-static bool isGenEnergyRequest = false;     // текущий запрос — регистр 62, а не основной блок
+// Что запрошено последним: от этого зависит ожидаемая длина ответа и разбор.
+enum RequestKind { REQ_BLOCK, REQ_GEN_ENERGY, REQ_BATT_CFG };
+static RequestKind requestKind = REQ_BLOCK;
 static uint32_t genEnergyRequestTimestamp = 0;  // 0 — ещё не запрашивали
+static uint32_t battCfgRequestTimestamp = 0;    // 0 — ещё не запрашивали
 
 static InverterShowLoaderFn s_showLoader = nullptr;
 static InverterUpdateUiFn s_updateUi = nullptr;
@@ -38,6 +41,11 @@ static float dayLoadEnergy = 0.0f;
 static float dayBattCharge = 0.0f;
 static float dayBattDischarge = 0.0f;
 static float dayGenEnergy = 0.0f;
+// Настройки батареи из инвертора (регистры 204..217), действительны при battCfgValid
+static bool battCfgValid = false;
+static uint16_t battCapacityAh = 0;
+static uint16_t battShutdownSoc = 0;
+static uint16_t battOperMode = 0;
 
 static uint8_t calculateChecksum(uint8_t* buf, int len) {
     uint8_t checksum = 0;
@@ -174,13 +182,23 @@ void inverterRequestData(bool blockOnly) {
 
     req_seq++;
 
-    // Раз в минуту вместо блока читаем суточную энергию генератора (регистр вне блока).
-    // Только после первого успешного блока — при старте сначала основные данные.
-    isGenEnergyRequest = !blockOnly && lastSuccessTimestamp != 0 &&
-        (genEnergyRequestTimestamp == 0 || millis() - genEnergyRequestTimestamp >= GEN_ENERGY_INTERVAL_MS);
-    if (isGenEnergyRequest) genEnergyRequestTimestamp = millis();
-    const uint16_t regStart = isGenEnergyRequest ? ADDR_DAY_GEN_ENERGY : REG_BLOCK_START;
-    const uint16_t regLen = isGenEnergyRequest ? 1 : REG_BLOCK_LEN;
+    // Изредка вместо блока читаем регистры вне блока: раз в час настройки батареи (пока не прочитаны —
+    // раз в 5 минут), раз в минуту суточную энергию генератора. Только после первого успешного
+    // ответа — при старте сначала основные данные; во сне (blockOnly) только блок.
+    requestKind = REQ_BLOCK;
+    if (!blockOnly && lastSuccessTimestamp != 0) {
+        const uint32_t battCfgInterval = battCfgValid ? BATT_CFG_INTERVAL_MS : BATT_CFG_RETRY_MS;
+        if (battCfgRequestTimestamp == 0 || millis() - battCfgRequestTimestamp >= battCfgInterval) {
+            requestKind = REQ_BATT_CFG;
+            battCfgRequestTimestamp = millis();
+        } else if (genEnergyRequestTimestamp == 0 || millis() - genEnergyRequestTimestamp >= GEN_ENERGY_INTERVAL_MS) {
+            requestKind = REQ_GEN_ENERGY;
+            genEnergyRequestTimestamp = millis();
+        }
+    }
+    uint16_t regStart = REG_BLOCK_START, regLen = REG_BLOCK_LEN;
+    if (requestKind == REQ_GEN_ENERGY) { regStart = ADDR_DAY_GEN_ENERGY; regLen = 1; }
+    else if (requestKind == REQ_BATT_CFG) { regStart = ADDR_BATT_CAPACITY_AH; regLen = BATT_CFG_LEN; }
 
     uint8_t modbus_frame[8];
     modbus_frame[0] = INVERTER_SLAVE_ID;
@@ -310,7 +328,9 @@ void inverterHandleResponse() {
 
     // В кадре должен быть весь блок регистров + Modbus CRC (2 байта) до хвоста V5 (checksum + 0x15).
     const int byteCount = buffer[dataOffset - 1];
-    const int expectedBytes = (isGenEnergyRequest ? 1 : REG_BLOCK_LEN) * 2;
+    const int expectedRegs = requestKind == REQ_GEN_ENERGY ? 1
+                           : requestKind == REQ_BATT_CFG ? BATT_CFG_LEN : REG_BLOCK_LEN;
+    const int expectedBytes = expectedRegs * 2;
     if (byteCount < expectedBytes || dataOffset + byteCount + 2 > len - 2) {
         dropFrame("incomplete Modbus data");
         return;
@@ -321,7 +341,39 @@ void inverterHandleResponse() {
         return;
     }
 
-    if (isGenEnergyRequest) {
+    if (requestKind == REQ_BATT_CFG) {
+        // Ровно 14 регистров: ответ на блок или генератор (свой или чужой) не разбираем.
+        if (byteCount != BATT_CFG_LEN * 2) {
+            dropFrame("unexpected battery settings length");
+            return;
+        }
+        auto cfgReg = [&](uint16_t addr) {
+            int i = dataOffset + (addr - ADDR_BATT_CAPACITY_AH) * 2;
+            return (uint16_t)((buffer[i] << 8) | buffer[i + 1]);
+        };
+        uint16_t ah = cfgReg(ADDR_BATT_CAPACITY_AH);
+        uint16_t mode = cfgReg(ADDR_BATT_OPER_MODE);
+        uint16_t cut = cfgReg(ADDR_BATT_SHUTDOWN_SOC);
+        if (ah < 25 || ah > 2000 || cut > 50 || mode > 2) {
+            Serial.printf("[%lu] Implausible: BattCfg %uAh, shutdown %u%%, mode %u\n",
+                          (unsigned long)millis(), ah, cut, mode);
+            dropFrame("battery settings");
+            return;
+        }
+        battCapacityAh = ah;
+        battShutdownSoc = cut;
+        battOperMode = mode;
+        battCfgValid = true;
+        lastSuccessTimestamp = millis();
+        Serial.printf("[%lu] BattCfg: %uAh, shutdown %u%%, mode %u\n",
+                      (unsigned long)millis(), battCapacityAh, battShutdownSoc, battOperMode);
+        isRequestSent = false;
+        if (s_showLoader) s_showLoader(false);
+        if (s_updateUi) s_updateUi();
+        return;
+    }
+
+    if (requestKind == REQ_GEN_ENERGY) {
         // Ровно один регистр: длинный ответ — чужой кадр (например, блок), его не разбираем.
         if (byteCount != 2) {
             dropFrame("unexpected generator energy length");
@@ -428,6 +480,10 @@ int16_t inverterGetBattPower() { return battPower; }
 int16_t inverterGetGridPower() { return gridPower; }
 int16_t inverterGetGenPower() { return genPower; }
 float inverterGetDayGenEnergy() { return dayGenEnergy; }
+bool inverterHasBattConfig() { return battCfgValid; }
+uint16_t inverterGetBattCapacityAh() { return battCapacityAh; }
+uint16_t inverterGetBattShutdownSoc() { return battShutdownSoc; }
+uint16_t inverterGetBattOperMode() { return battOperMode; }
 // Нагрузка до инвертора: внешний CT (весь ввод дома) минус внутренний (порт сети инвертора).
 uint16_t inverterGetHomePower() {
     int32_t home = (int32_t)extCtPower - (int32_t)gridPower;

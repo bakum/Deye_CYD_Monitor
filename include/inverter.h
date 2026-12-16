@@ -43,6 +43,14 @@ int16_t inverterGetGridPower();
 int16_t inverterGetGenPower();
 /** Энергия от генератора за сутки, kWh (регистр 62, обновляется раз в минуту). */
 float inverterGetDayGenEnergy();
+/** Настройки батареи из инвертора (регистры 204..217, раз в час) прочитаны и правдоподобны. */
+bool inverterHasBattConfig();
+/** Ёмкость батареи, Ah (регистр 204). Действительна при inverterHasBattConfig(). */
+uint16_t inverterGetBattCapacityAh();
+/** SOC отключения батареи, % (регистр 217). Действительна при inverterHasBattConfig(). */
+uint16_t inverterGetBattShutdownSoc();
+/** Режим батареи (регистр 213): по напряжению / по ёмкости / без батареи; коды сверить по логу. */
+uint16_t inverterGetBattOperMode();
 /** Нагрузка на стороне сети (до инвертора), W: внешний CT − внутренний, не меньше 0. */
 uint16_t inverterGetHomePower();
 float inverterGetGridVolts();
